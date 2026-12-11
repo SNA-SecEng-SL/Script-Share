@@ -1,9 +1,10 @@
+# SCRIPT 1 OF 2: NemesIIS exposure and IOC check. Its own NinjaOne script; the triage script is separate.
 <#
 .SYNOPSIS
     NemesIIS (CVE-2026-142748) exposure and IOC check for NinjaOne. Read-only.
 
 .DESCRIPTION
-    Runs the following checks, in order
+    Performs the following checks:
       1. IIS (W3SVC) installed / running
       2. ASP.NET on .NET Framework loaded by IIS (ManagedEngine global module + managed app pools)
       3. System.Web.dll file version vs Dec 8, 2026 fixed builds
@@ -30,11 +31,9 @@
       nemesiisDetail  (Multi-line) full findings
 
 .NOTES
-    Draft v0.4 - the fixed build numbers come from Tenable's reading of MSRC; which binary they
+        DRAFT - the fixed build numbers come from Tenable's reading of MSRC; which binary they
     describe is not stated. System.Web.dll is used here as the best proxy. Confirm against the
-    MSRC KB list before treating "PATCHED" as authoritative. Added additional IoC enrichment
-    based on Huntress research.
-     
+    MSRC KB list before treating "PATCHED" as authoritative.
 #>
 
 # --- 64-bit relaunch (Ninja can start 32-bit PowerShell; inetsrv config is invisible under WOW64) ---
@@ -59,6 +58,10 @@ function Write-NinjaField($name, $value) {
     # Try the cmdlet first; fall back to the agent CLI (works in a relaunched 64-bit child,
     # where the injected Ninja cmdlets are often missing). Never fail silently.
     $cli = "$env:ProgramData\NinjaRMMAgent\ninjarmm-cli.exe"
+    # No NinjaOne agent: skip field writes quietly; results still print and the exit code still applies
+    if (-not (Get-Command Ninja-Property-Set -ErrorAction SilentlyContinue) -and -not (Test-Path $cli)) {
+        $script:noNinja = $true; return
+    }
     try {
         if (Get-Command Ninja-Property-Set -ErrorAction SilentlyContinue) {
             Ninja-Property-Set $name $value -ErrorAction Stop | Out-Null
@@ -151,9 +154,14 @@ if ($aspnetInPlay) {
         }
 
         # --- Check 4: stale workers (patched on disk, old code in memory) ---
+        # Servicing keeps the file's build date, so LastWriteTime is not the install time.
+        # Use the latest update install since Dec 8 (Setup log) when it is later.
+        $installed = (Get-WinEvent -FilterHashtable @{ LogName = 'Setup'; Id = 2; StartTime = (Get-Date '2026-12-08') } |
+                      Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated
+        $cutoff = @($sw.LastWriteTime, $installed) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1
         foreach ($w in Get-Process w3wp) {
-            if ($w.StartTime -lt $sw.LastWriteTime) {
-                $findings.Add("w3wp PID $($w.Id) started $($w.StartTime.ToString('yyyy-MM-dd HH:mm')), before System.Web.dll was updated - recycle or reboot.")
+            if ($w.StartTime -lt $cutoff) {
+                $findings.Add("w3wp PID $($w.Id) started $($w.StartTime.ToString('yyyy-MM-dd HH:mm')), before the update was installed ($($cutoff.ToString('yyyy-MM-dd HH:mm'))) - recycle or reboot.")
                 Set-Result 'VULNERABLE - stale worker process' 1
             }
         }
@@ -248,6 +256,26 @@ foreach ($r in $webRoots) {
                        ($_.LastWriteTime -ge $since -and $_.DirectoryName -match '\\(aspnet_client|system_web|Config|App_Start|app_protected_files)(\\|$)') } |
         ForEach-Object { $hostIoc.Add("Possible webshell $($_.FullName) ($($_.LastWriteTime.ToString('MM-dd HH:mm')))") }
 }
+# Any page changed since the window opened, anywhere in a web root, that carries webshell code
+$shellRx = 'Process\.Start|ProcessStartInfo|WScript\.Shell|cmd\.exe|Assembly\.Load|Convert\.FromBase64String\s*\(\s*Request|Request\.Headers\[\s*"X-|eval\s*\(\s*Request'
+$newBins = [System.Collections.Generic.List[string]]::new()
+foreach ($r in $webRoots) {
+    Get-ChildItem $r -Recurse -File -Force -Include *.aspx, *.ashx, *.asmx, *.asax, *.cshtml, *.config |
+        Where-Object { $_.LastWriteTime -ge $since -and $_.Length -lt 2MB } |
+        ForEach-Object {
+            if ((Get-Content $_.FullName -Raw) -match $shellRx) {
+                $hostIoc.Add("Changed page with webshell code ($($Matches[0])): $($_.FullName) ($($_.LastWriteTime.ToString('MM-dd HH:mm')))")
+            }
+        }
+    # Webshells loaded as assemblies: new DLLs in a site's bin folder. Could be an app update, so listed, not alerted
+    Get-ChildItem $r -Recurse -File -Force -Filter *.dll |
+        Where-Object { $_.LastWriteTime -ge $since -and $_.DirectoryName -match '\\bin(\\|$)' } |
+        ForEach-Object { $newBins.Add("$($_.FullName) ($($_.LastWriteTime.ToString('MM-dd HH:mm')))") }
+}
+if ($newBins.Count) {
+    $findings.Add("Review: $($newBins.Count) DLL(s) in site bin folders changed since $($since.ToString('MM-dd')). Confirm each matches an app deployment: " +
+                  (($newBins | Select-Object -First 5) -join '; '))
+}
 
 # Compiled exploit code in Temporary ASP.NET Files (Huntress YARA strings, ASCII and UTF-16).
 # Generated files can be deleted after compile, so a clean result here is not proof.
@@ -298,17 +326,43 @@ Get-NetTCPConnection | Where-Object { $badIps -contains $_.RemoteAddress } |
 Get-DnsClientCache | Where-Object { $_.Entry -match 'kaquanhao\.oss-cn-hongkong|45-39-198-18\.sslip\.io|f1push-eino\.workers\.dev|un\.info\.np|moneroocean' } |
     ForEach-Object { $hostIoc.Add("DNS cache entry $($_.Entry)") }
 
+# Cloud metadata from the IIS process tree (cloud agents query it legitimately, so only these owners count)
+$metaOwners = 'w3wp', 'cmd', 'powershell', 'pwsh', 'python', 'pythonw', 'curl', 'certutil', 'bitsadmin', 'wscript', 'cscript', 'mshta'
+Get-NetTCPConnection -RemoteAddress 169.254.169.254 | ForEach-Object {
+    $pn = (Get-Process -Id $_.OwningProcess).ProcessName
+    if ($metaOwners -contains $pn) { $hostIoc.Add("Cloud metadata connection from $pn (PID $($_.OwningProcess))") }
+}
+Get-DnsClientCache | Where-Object { $_.Entry -match '^metadata\.google\.internal' } |
+    ForEach-Object { $findings.Add("Review: DNS cache has $($_.Entry). Normal on GCP VMs; suspicious anywhere else") }
+
+# Command lines and PowerShell script blocks touching machine keys or cloud metadata, any process
+$cmdRx = 'machineKey|AutoGenKeys|169\.254\.169\.254|metadata\.google\.internal'
+foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $since } -MaxEvents 50000)) {
+    $cl = [string]$e.Properties[8].Value
+    if ($cl -match $cmdRx) {
+        $hostIoc.Add("Command line with $($Matches[0]) at $($e.TimeCreated.ToString('MM-dd HH:mm')): $($cl.Substring(0, [Math]::Min(160, $cl.Length)))")
+    }
+}
+# Script block logging (4104), if enabled. Skips blocks from this script itself.
+foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104; StartTime = $since } -MaxEvents 20000)) {
+    $sb = [string]$e.Properties[2].Value
+    # Long scripts are logged in several blocks, so match this script's own variable names, not its header
+    if ($sb -match $cmdRx -and $sb -notmatch '\$hostIoc|\$cmdRx|\$metaOwners') {
+        $hostIoc.Add("PowerShell script block with $($Matches[0]) at $($e.TimeCreated.ToString('MM-dd HH:mm'))")
+    }
+}
+
 # Processes started by IIS workers (Security 4688, and Sysmon 1 if installed)
 $w3wpX = "*[System[(EventID=4688) and TimeCreated[@SystemTime>='$($since.ToUniversalTime().ToString('s'))Z']]] and " +
          "*[EventData[Data[@Name='ParentProcessName']='C:\Windows\System32\inetsrv\w3wp.exe' or Data[@Name='ParentProcessName']='C:\Windows\SysWOW64\inetsrv\w3wp.exe']]"
 $kids = @(Get-WinEvent -LogName Security -FilterXPath $w3wpX -MaxEvents 2000)
-$badKids = '^(cmd|whoami|hostname|ipconfig|tasklist|netstat|net|net1|route|powershell|pwsh|cscript|wscript|mshta|certutil|rundll32|regsvr32|bitsadmin|curl)\.exe$'
+$badKids = '^(cmd|whoami|hostname|ipconfig|tasklist|netstat|net|net1|route|systeminfo|quser|query|nltest|arp|wmic|powershell|pwsh|cscript|wscript|mshta|certutil|rundll32|regsvr32|bitsadmin|curl)\.exe$'
 $vbc = 0
 foreach ($e in $kids) {
     $img = Split-Path $e.Properties[5].Value -Leaf
     $cmd = [string]$e.Properties[8].Value
     if ($img -eq 'vbc.exe') { $vbc++; continue }
-    if ($img -match $badKids -or $cmd -match 'NEMESIIS|__NEM_|o_[a-z0-9]{6}\.txt') {
+    if ($img -match $badKids -or $cmd -match 'NEMESIIS|__NEM_|o_[a-z0-9]{6}\.txt|echo\s+RCE|set\s+/a\s+\d') {
         $hostIoc.Add("w3wp started $img $($e.TimeCreated.ToString('MM-dd HH:mm')): $($cmd.Substring(0, [Math]::Min(160, $cmd.Length)))")
     }
 }
@@ -317,7 +371,7 @@ if (-not $auditOn) { $blindSpot.Add('Process creation auditing (4688) is off: w3
 if ($vbc) { $findings.Add("Info: w3wp started vbc.exe $vbc time(s) since $($since.ToString('MM-dd')). Normal ASP.NET compilation unless it lines up with log hits") }
 
 $sysmon = @(Get-WinEvent -LogName 'Microsoft-Windows-Sysmon/Operational' -FilterXPath "*[System[(EventID=1)]] and *[EventData[Data[@Name='ParentImage']='C:\Windows\System32\inetsrv\w3wp.exe']]" -MaxEvents 500 |
-            Where-Object { $_.TimeCreated -ge $since -and $_.Message -match '(?m)^Image: .*\\(cmd|whoami|hostname|ipconfig|tasklist|netstat|net1?|route|powershell|pwsh|cscript|wscript|mshta|certutil|rundll32)\.exe' })
+            Where-Object { $_.TimeCreated -ge $since -and $_.Message -match '(?m)^Image: .*\\(cmd|whoami|hostname|ipconfig|tasklist|netstat|net1?|route|systeminfo|quser|nltest|wmic|powershell|pwsh|cscript|wscript|mshta|certutil|rundll32)\.exe' })
 foreach ($e in $sysmon) { $hostIoc.Add("Sysmon: w3wp child process at $($e.TimeCreated.ToString('MM-dd HH:mm'))") }
 
 # Carrier read (Huntress high-fidelity): w3wp reading the WinSxS aspnet_webadmin default.aspx.
@@ -390,5 +444,6 @@ $detail = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm')] $status`n" + ($findings -joi
 Write-NinjaField 'nemesiisStatus' $status
 Write-NinjaField 'nemesiisDetail' $detail
 Write-Output $detail
+if ($script:noNinja) { Write-Output '(No NinjaOne agent found: custom fields not written.)' }
 if ($script:fieldFail -and $exit -eq 0) { exit 4 }   # 4 = check ran, but fields did not update
 exit $exit
