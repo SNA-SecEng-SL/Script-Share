@@ -1,4 +1,4 @@
-# SCRIPT 1 OF 2: NemesIIS exposure and IOC check. Its own NinjaOne script; the triage script is separate.
+# SCRIPT 1 OF 2: NemesIIS exposure and IOC check. NinjaOne version
 <#
 .SYNOPSIS
     NemesIIS (CVE-2026-142748) exposure and IOC check for NinjaOne. Read-only.
