@@ -16,7 +16,7 @@ Neither script changes anything on the server.
 
 CVE-2026-142748 is a pre-authentication remote code execution flaw (CVSS 3.1 9.8) in classic ASP.NET on .NET Framework 3.5 and 4.6.2 through 4.8.1, hosted on IIS. ASP.NET Core is not affected. Microsoft fixed it in the December 8, 2026 .NET Framework cumulative update, and the fix needs a restart. Exploitation in the wild started December 9 and the CVE is on CISA KEV.
 
-## Get-NemesIISExposure.ps1
+## NemesIISExposureCheck.ps1
 
 Checks the following:
 
@@ -100,7 +100,7 @@ Get-ChildItem \\fileserver\nemesiis$\*.json | ForEach-Object { Get-Content $_ -R
     Sort-Object exitCode -Descending | Format-Table host, exitCode, status, checked -AutoSize
 ```
 
-## Get-NemesIISIocTriage.ps1
+## NemesIIS-IocTriage.ps1
 
 Run on a server that came back with exit 3. Its output is ordered so the important parts survive an RMM's output limit:
 
