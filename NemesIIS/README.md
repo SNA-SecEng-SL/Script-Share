@@ -40,6 +40,14 @@ Checks the following:
      - `w3wp.exe` reading the WinSxS `aspnet_webadmin` page (Security 4663, ReadData).
      - Live connections and DNS cache entries for the published infrastructure.
    - **In the IIS logs:** request patterns since 2026-12-07, timed against when the patch took effect.
+   - **Ransomware stage (Huntress Update #8):**
+     - `C:\ProgramData\DeviceHealth_*` staging folders and marker files, with the files inside checked against the published payload hashes
+     - Scheduled tasks under `\Microsoft\Windows\DeviceHealth\`, and any scheduled task that runs MSBuild as SYSTEM
+     - The `Global\WinSingle` mutex, and `FileEncryptor*.dll` in ProgramData, the temp folders or `C:\test`
+     - `.sorry`, `.tmpab` and `.tmpac` files in the web roots and the top three folder levels of each fixed drive
+     - `net stop MSSQL`, or `mssql%` / `mysql%` service stops, in command lines
+- **Access changes:** hidden local administrators (names ending in `$`), and Cloudflare tunnel binaries in temp or ProgramData folders. When a server has host indicators, attempts before the patch, or is unpatched, the result also lists accounts created and Administrators additions since 12/7, RDP and WinRM state, and any `cloudflared` service, for a person to review.
+- **New indicators:** the beacon address `198.211.104[.]54`, three ransomware payload hashes, and `nemesis_url-main_*.txt` output files.
 
 Log hits are attempts, not proof of anything. Huntress notes that response status codes (200, 404, 500) don't show whether an attempt worked. The script splits log hits three ways:
 
@@ -134,8 +142,10 @@ $v=$all[$n-1] -split ' '; 0..($h.Count-1) | % { '{0,-16} {1}' -f $h[$_],$v[$_] }
 - **Compiled exploit files can be deleted.** A clean result from Temporary ASP.NET Files is not proof. Custom ASP.NET `tempDirectory` locations aren't scanned.
 - **The log scan doesn't URL-decode** and only matches known strings. Huntress notes attackers can change tokens, markers and WinSxS folders.
 - **Exposure is per server.** The script reports bindings, but it can't tell whether your firewall publishes them to the internet.
-- **Indicators keep growing.** This copy is current to Huntress Update #4. Check their post and the IOC CSV in [huntresslabs/threat-intel](https://github.com/huntresslabs/threat-intel) (2026-12 folder) for newer entries.
+- **Indicators keep growing.** This copy is current to Huntress Update #8. Check their post and the IOC CSV in [huntresslabs/threat-intel](https://github.com/huntresslabs/threat-intel) (2026-12 folder) for newer entries.
 - **Run in production on Windows Server 2022 with Windows PowerShell 5.1.** Written for Server 2016 and later. Server 2012 R2 needs WMF 5.1.
+- **The encrypted-file check is shallow.** It looks at web roots and three folder levels of each fixed drive, not every file.
+- **New-account checks rely on account management auditing** (Security events 4720 and 4732), which servers record by default.
 
 ## Sources
 
@@ -143,6 +153,15 @@ $v=$all[$n-1] -split ' '; 0..($h.Count-1) | % { '{0,-16} {1}' -f $h[$_],$v[$_] }
 - Huntress: [Exploitation of NemesIIS (CVE-2026-142748) Targets IIS Servers Running ASP.NET](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet)
 - Huntress IOC CSV: [huntresslabs/threat-intel](https://github.com/huntresslabs/threat-intel)
 - Microsoft: [Customer guidance for the out-of-band IIS security update CVE-2026-105519](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
+
+## Changelog
+
+Every result starts with a `Scanner:` line naming the version that produced it. The generic script's JSON has a `version` field. A result without either came from a version older than 2.3.0: re-run it.
+
+| Version | Date | Changes |
+| --- | --- | --- |
+| 2.3.0 | 2026-12-13 | Huntress Updates #5 to #8: ransomware stage artifacts, hidden admins, MSBuild tasks, Cloudflare tunnel binaries, beacon IP, new payload hashes. Version line in every result and in the JSON. Access review when a server is in question |
+| 2.2.0 | 2026-12-11 | Stale-worker check no longer flags workers started right after the patch reboot. Webshell content scan, machineKey / AutoGenKeys and cloud metadata in command lines, more recon tools |
 
 ## Author
 
