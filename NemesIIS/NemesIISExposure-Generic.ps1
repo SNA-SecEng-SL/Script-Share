@@ -12,11 +12,14 @@
       3. System.Web.dll file version vs Dec 8, 2026 fixed builds
       4. Pending reboot, and w3wp workers older than the patched System.Web.dll
       5. Server 2012 / 2012 R2 (no fix exists)
-      6. IOC sweep, Huntress Update #4 (2026-12-10 14:34 UTC):
+      6. IOC sweep, Huntress through Update #8 (2026-12-12):
          host: o_*.txt / KB*.tmp output files, payload names and hashes, netsvc miner + Defender
                exclusion, Edge-named startup cmd and scheduled task, _vti_ webshells, exploit
                strings in Temporary ASP.NET Files, w3wp child processes (4688/Sysmon),
-               WinSxS carrier read (4663), connections/DNS to listed infrastructure
+               WinSxS carrier read (4663), connections/DNS to listed infrastructure,
+               ransomware stage (DeviceHealth staging/task, WinSingle mutex, FileEncryptor,
+               .sorry files, MSBuild-as-SYSTEM tasks, SQL service stops), hidden local admins,
+               Cloudflare tunnel binaries
          logs: request patterns since 2026-12-07, timed against when the patch took effect
          Additional IoCs from other anonymous partner orgs.
 
@@ -42,8 +45,8 @@
 
 .NOTES
     Author:   Steven Lorenz, Secure Network Administration
-    Version:  1.2.0 (Generic)
-    Updated:  2026-12-11
+    Version:  2.3.0 (Generic)
+    Updated:  2026-12-13
     Source:   https://github.com/SNA-SecEng-SL/Script-Share/tree/main/NemesIIS  (README.md for setup, exit codes and known gaps)
     Read-only. No warranty: verify results against your own EDR and Microsoft's guidance.
 
@@ -65,6 +68,8 @@ if ($env:PROCESSOR_ARCHITEW6432 -eq 'AMD64' -and -not [Environment]::Is64BitProc
 
 $ErrorActionPreference = 'SilentlyContinue'
 $findings = [System.Collections.Generic.List[string]]::new()
+$ScriptVersion = '2.3.0'
+$findings.Add("Scanner: NemesIIS exposure check v$ScriptVersion (Generic), IOCs current to Huntress Update #8 (2026-12-12)")
 $exit     = 0
 $status   = 'CLEAR'
 $iocSince = Get-Date '2026-12-07'
@@ -84,6 +89,7 @@ function Write-Result([string]$st, [int]$code) {
         try {
             [pscustomobject]@{
                 host     = $env:COMPUTERNAME
+                version  = $ScriptVersion
                 checked  = (Get-Date).ToUniversalTime().ToString('o')
                 status   = $st
                 exitCode = $code
@@ -170,6 +176,12 @@ if ($aspnetInPlay) {
         $installed = (Get-WinEvent -FilterHashtable @{ LogName = 'Setup'; Id = 2; StartTime = (Get-Date '2026-12-08') } |
                       Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated
         $cutoff = @($sw.LastWriteTime, $installed) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1
+        # Servicing often logs "Installed" a few minutes AFTER the reboot that finished it, while
+        # app pools are already starting. A worker started after that boot loaded the new files.
+        $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        if ($installed -and $boot -and $installed -ge $boot -and ($installed - $boot).TotalMinutes -le 30) {
+            $cutoff = @($sw.LastWriteTime, $boot) | Sort-Object | Select-Object -Last 1
+        }
         foreach ($w in Get-Process w3wp) {
             if ($w.StartTime -lt $cutoff) {
                 $findings.Add("w3wp PID $($w.Id) started $($w.StartTime.ToString('yyyy-MM-dd HH:mm')), before the update was installed ($($cutoff.ToString('yyyy-MM-dd HH:mm'))) - recycle or reboot.")
@@ -233,6 +245,8 @@ foreach ($f in $recent) {
     $n = $f.Name
     if ($n -match '^o_[a-z0-9]{6}\.txt$')                         { $hostIoc.Add("Command output file $($f.FullName)") }
     elseif ($n -match '^KB\d+\.tmp$' -and $f.DirectoryName -eq "$env:WINDIR\Temp") { $hostIoc.Add("whoami output file $($f.FullName)") }
+    elseif ($n -match '^nemesis_url-main_\d+\.txt$')              { $hostIoc.Add("Exploit kit output file $($f.FullName)") }
+    elseif ($n -match '^cloudflared.*\.exe$')                      { $hostIoc.Add("Cloudflare tunnel binary in a temp or ProgramData folder: $($f.FullName)") }
     elseif ($n -eq 'svchost.exe')                                  { $hostIoc.Add("svchost.exe in a temp folder: $($f.FullName)") }
     elseif ($n -match '^[0-9a-f]{8}_svc\.cmd$')                    { $hostIoc.Add("Loader script $($f.FullName)") }
     elseif ($badNames -contains $n)                                { $hostIoc.Add("Known payload name $($f.FullName)") }
@@ -307,6 +321,9 @@ $blindSpot.Add('Custom ASP.NET tempDirectory locations are not scanned')
 
 # Known-bad hashes (Huntress list) on recent files in temp folders and ProgramData
 $badHash = @{
+    '651C19579D6448C72974C71E595FD5053E633A4FBD2CF03D8F6EB1814C51CC08' = 'ransomware payload.dat'
+    'F0B037E52231C4E83A0EEDAC7662FF5DD968239DD24732B560EAECC45F0CC4BD' = 'ransomware project.xml'
+    '79B3B8B1760BB33A4040D6C4C7D23937492CC8805C0ED0D65BD0E942EBFE633D' = 'ransomware decrypted DLL'
     '1A7E72BA208A6BF250530FF5B7796FDA7AA23FB7DB9DDCDE0F894675B48529C0' = 'recovery-stage.ps1'
     '1E2D3265E4B6EB47F79A5B0AA7C81E809AECE78F302B328054DCE44BE4E11E96' = 'Administrator_svc.ps1'
     '3759C83512FB5E5012177285393A5DDCC3B221CA426373DA997D5DD7DC029ADB' = 'batch script f'
@@ -329,8 +346,58 @@ foreach ($f in $hashTargets | Where-Object { $_ -and $_.Length -lt 50MB }) {
     if ($h -and $badHash.ContainsKey($h)) { $hostIoc.Add("Known-bad hash ($($badHash[$h])): $($f.FullName)") }
 }
 
+# Ransomware stage (Huntress Update #8): DeviceHealth staging, task, mutex, encrypted files
+foreach ($d in @(Get-ChildItem "$env:ProgramData" -Force -Filter 'DeviceHealth_*')) {
+    $hostIoc.Add("Ransomware staging item $($d.FullName)")
+    if ($d.PSIsContainer) {
+        foreach ($x in @(Get-ChildItem $d.FullName -File -Force | Where-Object { $_.Length -lt 50MB })) {
+            $h = (Get-FileHash $x.FullName -Algorithm SHA256).Hash
+            if ($h -and $badHash.ContainsKey($h)) { $hostIoc.Add("Known-bad hash ($($badHash[$h])): $($x.FullName)") }
+        }
+    }
+}
+Get-ScheduledTask -TaskPath '\Microsoft\Windows\DeviceHealth\*' |
+    ForEach-Object { $hostIoc.Add("Scheduled task $($_.TaskPath)$($_.TaskName)") }
+$mx = $null
+if ([System.Threading.Mutex]::TryOpenExisting('Global\WinSingle', [ref]$mx)) { $hostIoc.Add('Ransomware mutex Global\WinSingle is held'); $mx.Dispose() }
+foreach ($d in @("$env:ProgramData", "$env:SystemDrive\test") + $tempDirs) {
+    Get-ChildItem $d -Recurse -Depth 2 -File -Force -Filter 'FileEncryptor*.dll' |
+        ForEach-Object { $hostIoc.Add("Ransomware assembly $($_.FullName)") }
+}
+# Encrypted files: web roots plus the top three levels of each fixed drive (not a full disk walk)
+$sorry = @(foreach ($v in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3').DeviceID) {
+    Get-ChildItem "$v\" -Recurse -Depth 3 -File -Force -Include *.sorry, *.tmpab, *.tmpac
+}) + @(foreach ($r in $webRoots) { Get-ChildItem $r -Recurse -File -Force -Include *.sorry, *.tmpab, *.tmpac })
+if ($sorry.Count) { $hostIoc.Add("Encrypted or ransomware temp files: $($sorry.Count), e.g. $($sorry[0].FullName)") }
+
+# Scheduled tasks that run MSBuild as SYSTEM (ransomware launcher)
+Get-ScheduledTask | Where-Object {
+    ($_.Actions | Where-Object { $_.Execute -match 'msbuild' }) -and $_.Principal.UserId -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$'
+} | ForEach-Object { $hostIoc.Add("Scheduled task runs MSBuild as SYSTEM: $($_.TaskPath)$($_.TaskName)") }
+
+# Hidden local admins (names ending in $) and accounts created or added to Administrators since the window opened
+Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object { $_.PrincipalSource -eq 'Local' -and $_.Name -match '\$$' } |
+    ForEach-Object { $hostIoc.Add("Hidden local administrator $($_.Name)") }
+$acctEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4720, 4732; StartTime = $since } -MaxEvents 200)
+$newAccts = @($acctEvents | Where-Object { $_.Id -eq 4720 } | ForEach-Object { "$($_.Properties[0].Value) ($($_.TimeCreated.ToString('MM-dd HH:mm')))" })
+# 4732 fields: MemberName, MemberSid, TargetUserName, TargetDomainName, TargetSid
+$adminAdds = @($acctEvents | Where-Object { $_.Id -eq 4732 -and "$($_.Properties[4].Value)" -eq 'S-1-5-32-544' } |
+               ForEach-Object {
+                   $sid = "$($_.Properties[1].Value)"
+                   $who = $sid
+                   try { $who = ([Security.Principal.SecurityIdentifier]$sid).Translate([Security.Principal.NTAccount]).Value } catch { }
+                   "$who ($($_.TimeCreated.ToString('MM-dd HH:mm')))"
+               })
+$accessNote = @()
+if ($newAccts.Count)  { $accessNote += "accounts created: $(($newAccts | Select-Object -First 5) -join ', ')" }
+if ($adminAdds.Count) { $accessNote += "added to local Administrators: $(($adminAdds | Select-Object -First 5) -join ', ')" }
+$rdpOn   = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server').fDenyTSConnections -eq 0
+$winrmOn = (Get-Service WinRM).Status -eq 'Running'
+$cfSvc   = @(Get-Service | Where-Object { $_.Name -match 'cloudflared' -or $_.DisplayName -match 'cloudflared' })
+if ($cfSvc.Count) { $accessNote += "cloudflared service: $(($cfSvc.Name) -join ', ')" }
+
 # Live connections and DNS cache against Huntress infrastructure
-$badIps = '129.226.91.205', '38.102.85.181', '45.39.198.18', '104.243.43.115', '149.104.111.71', '149.56.17.168',
+$badIps = '198.211.104.54', '129.226.91.205', '38.102.85.181', '45.39.198.18', '104.243.43.115', '149.104.111.71', '149.56.17.168',
           '180.71.194.241', '59.96.60.100', '132.243.175.158', '134.255.225.217', '38.242.137.130'
 Get-NetTCPConnection | Where-Object { $badIps -contains $_.RemoteAddress } |
     ForEach-Object { $hostIoc.Add("Connection to $($_.RemoteAddress):$($_.RemotePort) ($($_.State)), PID $($_.OwningProcess)") }
@@ -347,7 +414,7 @@ Get-DnsClientCache | Where-Object { $_.Entry -match '^metadata\.google\.internal
     ForEach-Object { $findings.Add("Review: DNS cache has $($_.Entry). Normal on GCP VMs; suspicious anywhere else") }
 
 # Command lines and PowerShell script blocks touching machine keys or cloud metadata, any process
-$cmdRx = 'machineKey|AutoGenKeys|169\.254\.169\.254|metadata\.google\.internal'
+$cmdRx = 'machineKey|AutoGenKeys|169\.254\.169\.254|metadata\.google\.internal|net\s+stop\s+MSSQL|mssql%|mysql%|schtasks.*DeviceHealth'
 foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $since } -MaxEvents 50000)) {
     $cl = [string]$e.Properties[8].Value
     if ($cl -match $cmdRx) {
@@ -406,6 +473,7 @@ $logDirs = @($cfg.configuration.'system.applicationHost'.sites.siteDefaults.logF
 
 $patterns = 'aspnet_webadmin', '/o_[a-z0-9]{6}\.txt', 'HttpContext\.Current\.Response', '#Const\+P=1',
             'NEMESIIS', 'X-NemesIIS', 'Sub\+R\(__ctrl\)', 'Shared\+Sub\+New'
+$pre = 0
 $hits = @(foreach ($d in $logDirs) {
     Get-ChildItem $d -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -ge $since } |
         Select-String -Pattern $patterns | Select-Object -First 500
@@ -442,6 +510,15 @@ if ($hits.Count) {
 
     if ($exit -in 1, 2)  { Set-Result 'IOC - attempts on unpatched server' 3 }
     elseif ($pre -gt 0)  { Set-Result 'IOC - attempts before patch, investigate' 3 }
+}
+
+# Access changes are listed for review when the server has host IOCs, pre-patch attempts, or is unpatched
+if ($hostIoc.Count -or $pre -gt 0 -or $exit -in 1, 2) {
+    $state = "RDP $(if ($rdpOn) { 'enabled' } else { 'disabled' }), WinRM $(if ($winrmOn) { 'running' } else { 'stopped' })"
+    $findings.Add("Review access: $state" + $(if ($accessNote.Count) { '; ' + ($accessNote -join '; ') } else { '' }) +
+                  '. Check any account, admin add or remote access nobody can explain.')
+} elseif ($accessNote.Count) {
+    $findings.Add('Info: ' + ($accessNote -join '; '))
 }
 
 if ($blindSpot.Count) { $findings.Add('Not checked: ' + ($blindSpot -join '; ')) }
